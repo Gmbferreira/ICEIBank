@@ -11,13 +11,13 @@
 #     ./agencia/testar.sh contas
 #     ./agencia/testar.sh todas            (preparar + transferencia)
 #
-# Variaveis opcionais: PORTA_BASE (4021), USUARIO (admin), SENHA (icei123), VALOR.
+# Variaveis opcionais: PORTA_BASE (4000), USUARIO (admin), SENHA (icei123), VALOR.
 # A RABBITMQ_URL (usada so para listar as filas) vem do terminal ou de agencia/.env.
 
 set -uo pipefail
 
 PASTA_AGENCIA="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PORTA_BASE="${PORTA_BASE:-4021}"
+PORTA_BASE="${PORTA_BASE:-4000}"
 USUARIO="${USUARIO:-admin}"
 SENHA="${SENHA:-icei123}"
 VALOR="${VALOR:-0}"

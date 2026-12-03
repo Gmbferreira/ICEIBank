@@ -1,5 +1,6 @@
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 
+from src.middlewares.autenticacao_interna import autenticacao_interna
 from src.models.bully import CoordenadorRequest, EleicaoRequest
 
 router = APIRouter(prefix="/bully", tags=["bully"])
@@ -9,16 +10,18 @@ router = APIRouter(prefix="/bully", tags=["bully"])
 # rodando na thread atual). Uma rota "def" comum rodaria numa thread do pool.
 #
 # Sem JWT, como no roteiro: sao mensagens entre agencias, nao de clientes (ver
-# pergunta 3 da Parte A em RESPOSTAS.md).
+# pergunta 3 da Parte A em RESPOSTAS.md). Sprint 4: eleicao e coordenador passam
+# a exigir o token interno (x-token-interno). /bully/lider continua PUBLICA: o
+# app Flutter consulta essa rota para mostrar a lider, e fecha-la quebraria o app.
 
 
-@router.post("/eleicao")
+@router.post("/eleicao", dependencies=[Depends(autenticacao_interna)])
 async def receber_eleicao(request: Request, dados: EleicaoRequest):
     request.app.state.bully.receber_eleicao(dados.origemId, dados.vetorEnvio)
     return {"mensagem": "OK"}
 
 
-@router.post("/coordenador")
+@router.post("/coordenador", dependencies=[Depends(autenticacao_interna)])
 async def receber_coordenador(request: Request, dados: CoordenadorRequest):
     request.app.state.bully.receber_coordenador(dados.liderId, dados.vetorEnvio)
     return {"mensagem": "OK"}

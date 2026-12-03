@@ -13,6 +13,15 @@ TIMEOUT_SEGUNDOS = 1.0
 INTERVALO_HEARTBEAT_SEGUNDOS = 3.0
 
 
+def cliente_interno():
+    """Cliente HTTP para as rotas internas das OUTRAS agencias (Sprint 4): ja
+    anexa o token compartilhado (x-token-interno) em todas as requisicoes."""
+    return httpx.AsyncClient(
+        timeout=TIMEOUT_SEGUNDOS,
+        headers={config.CABECALHO_TOKEN_INTERNO: config.TOKEN_INTERNO},
+    )
+
+
 class ServicoBully:
     """Eleicao de lider pelo algoritmo de Bully (Garcia-Molina, 1982).
 
@@ -75,7 +84,7 @@ class ServicoBully:
         self.registro.registrar("ELEICAO_INICIADA", vetor, {"idAgencia": self.id_agencia})
 
         alguem_respondeu = False
-        async with httpx.AsyncClient(timeout=TIMEOUT_SEGUNDOS) as cliente:
+        async with cliente_interno() as cliente:
             for agencia in self._agencias_com_id_maior():
                 vetor_envio = self.relogio.ao_enviar()
                 respondeu = await self._enviar(
@@ -97,7 +106,7 @@ class ServicoBully:
         vetor = self.relogio.evento_local()
         self.registro.registrar("TORNOU_LIDER", vetor, {"idAgencia": self.id_agencia})
 
-        async with httpx.AsyncClient(timeout=TIMEOUT_SEGUNDOS) as cliente:
+        async with cliente_interno() as cliente:
             for agencia in self._outras_agencias():
                 vetor_envio = self.relogio.ao_enviar()
                 # Agencia fora do ar e ignorada: ela descobre a lider quando voltar
@@ -118,8 +127,17 @@ class ServicoBully:
         self.agendar_eleicao()
 
     def receber_coordenador(self, lider_id, vetor_recebido):
-        self.lider_atual = lider_id
         vetor = self.relogio.ao_receber(vetor_recebido)
+        # Sprint 4 (secao 6.4): regra do Bully que faltava. Um lider com id MENOR
+        # que o meu nao vale. Acontece quando uma agencia sobe antes das outras e
+        # se autoproclama lider: o anuncio dela pode chegar depois de eu (maior)
+        # ja ter assumido. Em vez de aceitar, disputo a lideranca - e venco, pois
+        # meu id e maior. Era a corrida vista ao subir as 3 agencias juntas.
+        if lider_id < self.id_agencia:
+            self.registro.registrar("LIDER_MENOR_REJEITADO", vetor, {"liderId": lider_id, "agencia": self.id_agencia})
+            self.agendar_eleicao()
+            return
+        self.lider_atual = lider_id
         self.registro.registrar("LIDER_ANUNCIADO", vetor, {"liderId": lider_id, "agencia": self.id_agencia})
 
     def obter_lider_atual(self):
@@ -141,7 +159,7 @@ class ServicoBully:
         try:
             if lider is None:
                 raise httpx.HTTPError(f"lider {self.lider_atual} nao esta em config.AGENCIAS")
-            async with httpx.AsyncClient(timeout=TIMEOUT_SEGUNDOS) as cliente:
+            async with cliente_interno() as cliente:
                 resposta = await cliente.get(f"{lider['url']}/bully/lider")
                 resposta.raise_for_status()
         except httpx.HTTPError:

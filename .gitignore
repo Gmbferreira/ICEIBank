@@ -8,9 +8,12 @@ __pycache__/
 .venv/
 venv/
 
-# Logs gerados em tempo de execucao (nao versionar)
-agencia/data/*.jsonl
-agencia/data/*.log
+# Estado e logs gerados em tempo de execucao (nao versionar): contas e
+# transacoes em disco (Sprint 4), logs .jsonl, marcadores de falha injetada.
+agencia/data/
+
+# Pacotes gerados das funcoes Lambda (Sprint 4, Parte F)
+serverless/build/
 
 # Segredos: a URL do RabbitMQ (com usuario e senha) fica so em variavel de
 # ambiente / .env local, nunca no git.

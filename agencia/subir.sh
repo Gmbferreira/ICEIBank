@@ -19,7 +19,7 @@ set -euo pipefail
 PASTA_AGENCIA="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PYTHON="$PASTA_AGENCIA/.venv/bin/python"
 ARQUIVO_ENV="$PASTA_AGENCIA/.env"
-PORTA_BASE="${PORTA_BASE:-4021}"   # 4000 + OFFSET 21 (config.py)
+PORTA_BASE="${PORTA_BASE:-4000}"   # config.py (OFFSET 0)
 
 AGENCIAS=("$@")
 [[ ${#AGENCIAS[@]} -eq 0 ]] && AGENCIAS=(0 1 2)
@@ -57,6 +57,19 @@ if [[ -z "$URL" ]]; then
         "RABBITMQ_URL=$URL" > "$ARQUIVO_ENV"
     ORIGEM="digitada agora (salva em agencia/.env)"
 fi
+
+# Sprint 4: segredo compartilhado das rotas internas (Bully e 2PC). Mesmo valor
+# do docker compose: vem do terminal ou do .env da raiz do projeto.
+if [[ -z "${TOKEN_INTERNO:-}" && -f "$PASTA_AGENCIA/../.env" ]]; then
+    TOKEN_INTERNO="$(sed -n 's/^[[:space:]]*TOKEN_INTERNO[[:space:]]*=[[:space:]]*//p' "$PASTA_AGENCIA/../.env" \
+        | head -1 | sed -e "s/^[\"']//" -e "s/[\"']\$//")"
+fi
+if [[ -z "${TOKEN_INTERNO:-}" ]]; then
+    echo -e "\e[31mTOKEN_INTERNO nao definido (nem no terminal, nem no .env da raiz).\e[0m"
+    echo "Crie o .env a partir do modelo:  cp .env.example .env  (e troque o valor)"
+    exit 1
+fi
+export TOKEN_INTERNO
 
 porta_em_uso() { ss -ltnH "sport = :$1" 2>/dev/null | grep -q .; }
 

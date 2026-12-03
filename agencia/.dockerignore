@@ -1,0 +1,11 @@
+# Nada disto entra na imagem. Em especial o .env: ele tem a URL do RabbitMQ com
+# a senha, e o que vai para a imagem fica gravado nas camadas dela.
+.env
+*.env
+.venv
+data
+__pycache__
+*.pyc
+*.log
+*.ps1
+*.sh

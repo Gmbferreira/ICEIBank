@@ -5,6 +5,9 @@ class Conta(BaseModel):
     id: int
     nomeAluno: str
     saldo: float
+    # Sprint 4: valor travado por transferencias 2PC em andamento. Continua
+    # dentro do saldo, mas nao pode ser gasto (ver services/saldo.py).
+    reservado: float = 0.0
 
 
 class CriarContaRequest(BaseModel):

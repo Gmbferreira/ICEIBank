@@ -3,7 +3,7 @@
 #     ./agencia/parar.sh          # derruba as 3
 #     ./agencia/parar.sh 1        # derruba so a agencia 1
 set -uo pipefail
-PORTA_BASE="${PORTA_BASE:-4021}"
+PORTA_BASE="${PORTA_BASE:-4000}"
 AGENCIAS=("$@")
 [[ ${#AGENCIAS[@]} -eq 0 ]] && AGENCIAS=(0 1 2)
 for id in "${AGENCIAS[@]}"; do

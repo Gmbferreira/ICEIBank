@@ -2,6 +2,8 @@ import json
 import os
 from datetime import datetime, timezone
 
+import src.config as config
+
 
 class RegistroEventos:
     """Grava eventos da agencia em um arquivo JSONL (uma linha JSON por evento).
@@ -17,9 +19,9 @@ class RegistroEventos:
 
     def __init__(self, nome_agencia):
         self.nome_agencia = nome_agencia
-        # src/services/ -> src/ -> agencia/ -> data/
-        pasta_agencia = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        pasta_dados = os.path.join(pasta_agencia, "data")
+        # Sprint 4: DATA_DIR (agencia/data fora de containers; o volume /dados
+        # dentro deles), para os logs tambem sobreviverem a um reinicio.
+        pasta_dados = config.DATA_DIR
         os.makedirs(pasta_dados, exist_ok=True)
         self.caminho_arquivo = os.path.join(pasta_dados, f"eventos-{nome_agencia}.jsonl")
 

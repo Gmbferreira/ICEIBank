@@ -20,7 +20,7 @@ export function salvarBaseUrl(url: string): void {
 }
 
 export function baseUrl(): string {
-  return localStorage.getItem(BASE_CHAVE) || "http://localhost:4021";
+  return localStorage.getItem(BASE_CHAVE) || "http://localhost:4000";
 }
 
 export class ApiErro extends Error {

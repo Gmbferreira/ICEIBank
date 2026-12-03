@@ -6,13 +6,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 import src.config as config
-from src.controllers import auth, bully, contas, transferencias
+from src.controllers import auth, bully, contas, protocolo, transferencias
 from src.services.mensageria import (
     CreditoRecusado,
     fechar_publicador,
     iniciar_consumidor,
     parar_consumidor,
 )
+from src.services.armazenamento import EstadoDuravel
 from src.services.bully_service import ServicoBully
 from src.services.registro_eventos import RegistroEventos
 from src.services.relogio_vetorial import RelogioVetorial
@@ -37,7 +38,7 @@ def processar_credito_remoto(app, mensagem):
     """
     relogio = app.state.relogio
     registro = app.state.registro
-    contas = app.state.contas
+    estado = app.state.estado
 
     id_conta = mensagem["idConta"]
     valor = mensagem["valor"]
@@ -45,11 +46,15 @@ def processar_credito_remoto(app, mensagem):
 
     vetor = relogio.ao_receber(mensagem["vetorEnvio"])
 
-    conta = contas.get(id_conta)
+    with estado.lock:
+        conta = estado.contas.get(id_conta)
+        if conta is not None:
+            conta.saldo += valor
+            estado.salvar()
     if conta is None:
-        # Caso conhecido e reproduzido na Parte C: as contas vivem em memoria,
-        # entao se esta agencia reiniciou, a conta que deveria receber o credito
-        # nao existe mais - a mensagem chegou, mas nao ha onde aplicar o valor.
+        # Caso reproduzido na Parte C do Sprint 2: a conta que deveria receber o
+        # credito nao existe nesta agencia (no Sprint 2 as contas viviam em
+        # memoria e sumiam num reinicio; desde o Sprint 4 elas ficam em disco).
         motivo = "conta nao encontrada"
         registro.registrar("CREDITO_REMOTO_FALHOU", vetor, {
             "idConta": id_conta,
@@ -62,7 +67,6 @@ def processar_credito_remoto(app, mensagem):
             f"publicado pela agencia {origem_agencia})"
         )
 
-    conta.saldo += valor
     registro.registrar("TRANSFERENCIA_CREDITO_REMOTO", vetor, {
         "idConta": id_conta,
         "valor": valor,
@@ -75,6 +79,10 @@ def create_app():
     agencia_config = next((a for a in config.AGENCIAS if a["id"] == id_agencia), None)
     if agencia_config is None:
         raise RuntimeError(f"Agencia {id_agencia} nao configurada em config.py")
+    if not config.TOKEN_INTERNO:
+        # Sprint 4: sem o segredo compartilhado, esta agencia nao conseguiria
+        # falar com as outras (Bully e 2PC) nem aceitar chamadas delas.
+        raise RuntimeError("Defina TOKEN_INTERNO (segredo compartilhado entre as agencias).")
 
     @asynccontextmanager
     async def lifespan(app):
@@ -109,7 +117,9 @@ def create_app():
     app.state.id_agencia = id_agencia
     app.state.relogio = RelogioVetorial(id_agencia, config.NUMERO_AGENCIAS)
     app.state.registro = RegistroEventos(f"agencia-{id_agencia}")
-    app.state.contas = {}
+    # Sprint 4: contas (e, a partir das Partes B e C, as transacoes 2PC) saem
+    # da memoria e passam a viver em disco, carregadas aqui ao subir.
+    app.state.estado = EstadoDuravel(id_agencia)
     app.state.bully = ServicoBully(id_agencia, app.state.relogio, app.state.registro)
 
     @app.exception_handler(HTTPException)
@@ -121,6 +131,7 @@ def create_app():
     app.include_router(contas.router)
     app.include_router(transferencias.router)
     app.include_router(bully.router)
+    app.include_router(protocolo.router)
     return app
 
 

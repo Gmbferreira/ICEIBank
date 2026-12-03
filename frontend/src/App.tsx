@@ -9,9 +9,9 @@ interface Mensagem {
 }
 
 const AGENCIAS = [
-  { id: 0, url: "http://localhost:4021", rotulo: "Agência 0 (porta 4021)" },
-  { id: 1, url: "http://localhost:4022", rotulo: "Agência 1 (porta 4022)" },
-  { id: 2, url: "http://localhost:4023", rotulo: "Agência 2 (porta 4023)" },
+  { id: 0, url: "http://localhost:4000", rotulo: "Agência 0 (porta 4000)" },
+  { id: 1, url: "http://localhost:4001", rotulo: "Agência 1 (porta 4001)" },
+  { id: 2, url: "http://localhost:4002", rotulo: "Agência 2 (porta 4002)" },
 ];
 
 export default function App() {

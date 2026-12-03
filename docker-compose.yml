@@ -1,0 +1,65 @@
+# ICEIBank - Sprint 4: as 3 agencias em containers.
+#
+#   docker compose up --build -d        sobe as 3 agencias
+#   docker compose ps                   estado dos containers
+#   docker compose logs -f              logs das 3 (Ctrl+C sai sem parar nada)
+#   docker compose restart agencia-0    reinicia uma agencia (o estado fica no volume)
+#   docker compose down                 para e remove os containers (volumes ficam)
+#   docker compose down -v              ... e APAGA os volumes (contas somem)
+#
+# Segredos: TOKEN_INTERNO vem do .env desta pasta; RABBITMQ_URL vem do
+# agencia/.env (o mesmo usado pelo subir.sh). Nenhum dos dois e versionado.
+services:
+  agencia-0:
+    build: ./agencia
+    env_file: ./agencia/.env
+    environment: &comum
+      AGENCIA_ID: "0"
+      FALHA_2PC: "${FALHA_2PC_0:-}"
+      TOKEN_INTERNO: ${TOKEN_INTERNO:?defina TOKEN_INTERNO no arquivo .env}
+      PORTA_BASE: "4000"
+      AGENCIAS_HOSTS: agencia-0,agencia-1,agencia-2
+      # Nuvem local (Parte F). Com SNS_TOPIC_ARN vazio, a agencia nao publica eventos.
+      AWS_ENDPOINT_URL: http://localstack:4566
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      SNS_TOPIC_ARN: ${SNS_TOPIC_ARN:-}
+    ports: ["4000:4000"]
+    volumes: ["dados-0:/dados"]
+    restart: on-failure
+  agencia-1:
+    build: ./agencia
+    env_file: ./agencia/.env
+    environment:
+      <<: *comum
+      AGENCIA_ID: "1"
+      FALHA_2PC: "${FALHA_2PC_1:-}"
+    ports: ["4001:4001"]
+    volumes: ["dados-1:/dados"]
+    restart: on-failure
+  agencia-2:
+    build: ./agencia
+    env_file: ./agencia/.env
+    environment:
+      <<: *comum
+      AGENCIA_ID: "2"
+      FALHA_2PC: "${FALHA_2PC_2:-}"
+    ports: ["4002:4002"]
+    volumes: ["dados-2:/dados"]
+    restart: on-failure
+  localstack:
+    profiles: ["nuvem"]   # so sobe com: docker compose --profile nuvem up
+    image: localstack/localstack
+    ports: ["4566:4566"]
+    environment:
+      LOCALSTACK_AUTH_TOKEN: ${LOCALSTACK_AUTH_TOKEN:-}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock   # o LocalStack cria containers para executar as Lambdas
+      - ./localstack:/scripts:ro
+      - ./serverless/build:/serverless:ro
+
+volumes:
+  dados-0:
+  dados-1:
+  dados-2:

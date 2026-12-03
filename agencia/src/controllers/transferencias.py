@@ -6,6 +6,7 @@ import src.config as config
 from src.controllers.auth import obter_usuario_atual
 from src.models.contas import TransferenciaRequest
 from src.services.mensageria import descrever_erro, publicar, routing_key_credito
+from src.services.saldo import saldo_disponivel
 
 router = APIRouter(tags=["transferencias"])
 
@@ -14,20 +15,23 @@ router = APIRouter(tags=["transferencias"])
 async def transferir(request: Request, dados: TransferenciaRequest):
     relogio = request.app.state.relogio
     registro = request.app.state.registro
-    contas = request.app.state.contas
+    estado = request.app.state.estado
     id_agencia = request.app.state.id_agencia
-
-    conta_origem = contas.get(dados.idOrigem)
-    if conta_origem is None:
-        raise HTTPException(status_code=404, detail="Conta de origem nao encontrada nesta agencia.")
-    if conta_origem.saldo < dados.valor:
-        raise HTTPException(status_code=400, detail="Saldo insuficiente.")
 
     agencia_destino = config.agencia_responsavel(dados.idDestino)
 
     # O debito e sempre local, pois esta agencia e a dona da conta de origem.
-    vetor_debito = relogio.evento_local()
-    conta_origem.saldo -= dados.valor
+    # Sprint 4 (Parte A): debito gravado em disco; a Parte C troca este fluxo
+    # inteiro pelo 2PC.
+    with estado.lock:
+        conta_origem = estado.contas.get(dados.idOrigem)
+        if conta_origem is None:
+            raise HTTPException(status_code=404, detail="Conta de origem nao encontrada nesta agencia.")
+        if saldo_disponivel(conta_origem) < dados.valor:
+            raise HTTPException(status_code=422, detail="Saldo insuficiente.")
+        vetor_debito = relogio.evento_local()
+        conta_origem.saldo -= dados.valor
+        estado.salvar()
     registro.registrar("TRANSFERENCIA_DEBITO", vetor_debito, {
         "idOrigem": dados.idOrigem,
         "idDestino": dados.idDestino,
@@ -37,12 +41,15 @@ async def transferir(request: Request, dados: TransferenciaRequest):
     if agencia_destino == id_agencia:
         # Caso simples: mesma agencia, credita direto (sem mensagem entre agencias,
         # portanto sem ao_enviar/ao_receber do relogio vetorial).
-        conta_destino = contas.get(dados.idDestino)
-        if conta_destino is None:
-            conta_origem.saldo += dados.valor
-            raise HTTPException(status_code=404, detail="Conta de destino nao encontrada.")
-        vetor_credito = relogio.evento_local()
-        conta_destino.saldo += dados.valor
+        with estado.lock:
+            conta_destino = estado.contas.get(dados.idDestino)
+            if conta_destino is None:
+                conta_origem.saldo += dados.valor
+                estado.salvar()
+                raise HTTPException(status_code=404, detail="Conta de destino nao encontrada.")
+            vetor_credito = relogio.evento_local()
+            conta_destino.saldo += dados.valor
+            estado.salvar()
         registro.registrar("TRANSFERENCIA_CREDITO", vetor_credito, {
             "idOrigem": dados.idOrigem,
             "idDestino": dados.idDestino,
@@ -80,7 +87,9 @@ async def transferir(request: Request, dados: TransferenciaRequest):
             "valor": dados.valor,
             "erro": descrever_erro(erro),
         })
-        conta_origem.saldo += dados.valor
+        with estado.lock:
+            conta_origem.saldo += dados.valor
+            estado.salvar()
         raise HTTPException(
             status_code=502,
             detail="Falha ao publicar a transferencia no broker. Debito revertido.",
