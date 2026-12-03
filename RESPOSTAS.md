@@ -1,4 +1,4 @@
-# RESPOSTAS - ICEIBank (Sprints 1, 2 e 3)
+# RESPOSTAS - ICEIBank (Sprints 1, 2, 3 e 4)
 
 Aluno: Guilherme Martini Brina Ferreira
 Matrícula/RA 1153221
@@ -11,6 +11,9 @@ Matrícula/RA 1153221
 > As respostas do **Sprint 3** ficam reunidas na seção "Sprint 3", no fim do
 > documento: a numeração das partes recomeça no roteiro novo (há uma "Parte B"
 > em cada sprint), então mantê-las juntas evita confusão.
+>
+> Pelo mesmo motivo, as respostas do **Sprint 4** (2PC, Docker e LocalStack) ficam
+> na seção "Sprint 4", depois da do Sprint 3.
 
 ## Resumo do que foi entregue (estado atual - Sprint 2)
 
@@ -1421,3 +1424,254 @@ offline.
 - **`agencia/subir.ps1`:** abre uma janela por agência (logs separados para as
   evidências, e derrubar uma agência é fechar a janela). A URL do RabbitMQ fica em
   `agencia/.env`, fora do Git.
+
+---
+
+# Sprint 4 - Transação distribuída (2PC), containers e nuvem local
+
+## [Sprint 4] Parte A (seção 5.10)
+
+**Execução de referência.** As 3 agências sobem com `docker compose up --build -d`
+(imagem `python:3.12-slim`, portas 4000, 4001 e 4002, um volume nomeado por agência
+montado em `/dados`). Sequência executada e resultados:
+
+| Passo | Resultado |
+|---|---|
+| Subida simultânea das 3 agências | todas com `liderAtual = 2` (`/bully/lider`) |
+| Contas 0, 1 e 2 criadas com saldo 1000 | `201` nas três agências |
+| Saque de 2000 na conta 0 | `422 Saldo insuficiente.` |
+| Depósito de 50 e transferência 0 -> 1 de 100 (RabbitMQ) | conta 0 = 950, conta 1 = 1100 |
+| `GET /2pc/transacoes` sem token / token errado / token certo | `401` / `401` / `200` |
+| `POST /bully/eleicao` sem token | `401` |
+| `docker compose restart agencia-0` e nova consulta | conta 0 continua com 950 |
+
+Prints: `evidencias/sprint4/compose-up.png`, `persistencia-volume.png` e
+`token-interno-401.png`.
+
+Depois do restart, o arquivo de estado no volume (`/dados/estado-agencia-0.json`)
+ficou assim:
+
+```json
+{"contas": {"0": {"id": 0, "nomeAluno": "Aluno 0", "saldo": 950.0, "reservado": 0.0}},
+ "coordenacoes": {}, "participacoes": {}}
+```
+
+**P1 - Por que o arquivo é gravado em um temporário e depois renomeado, em vez de
+sobrescrever o arquivo definitivo diretamente? O que poderia ficar no disco se a
+agência caísse no meio de uma escrita direta?**
+
+Sobrescrever o arquivo definitivo não é uma operação única. Abrir com `"w"` primeiro
+**trunca** o arquivo para zero bytes, e só depois o conteúdo novo é escrito, em
+pedaços. Se a agência cair nesse meio-tempo, o disco pode ficar com:
+
+- um arquivo **vazio** (caiu logo depois de truncar);
+- um JSON **pela metade** (`{"contas": {"0": {"id": 0, "sal`), que o `json.load`
+  não consegue ler, e a agência nem sobe;
+- no pior caso, um arquivo que é JSON válido mas mistura o estado antigo com o
+  novo: por exemplo, o saldo já debitado e a transação ainda como "em andamento".
+
+Com o temporário, o arquivo definitivo nunca é tocado durante a escrita. A sequência
+em `armazenamento.py` é:
+
+1. escrever tudo em `estado-agencia-<id>.json.tmp`;
+2. `flush()`, que passa o buffer do Python para o sistema operacional;
+3. `os.fsync()`, que obriga o sistema operacional a gravar no disco, em vez de
+   deixar os dados só no cache de página;
+4. `os.replace(tmp, definitivo)`, a troca de nome.
+
+O rename é atômico no mesmo sistema de arquivos: quem ler o arquivo vê o estado
+antigo inteiro ou o novo inteiro, nunca um meio-termo. Se a queda acontecer antes do
+passo 4, sobra só um `.tmp` inútil e o definitivo continua com o estado anterior,
+que era consistente. O `fsync` antes do rename é o que garante que o arquivo que
+passou a ter o nome definitivo tem mesmo o conteúdo no disco. Sem ele, uma queda de
+energia poderia deixar o nome novo apontando para dados que ainda estavam só na
+memória.
+
+Isso importa ainda mais por causa da decisão de guardar **tudo em um arquivo só**
+(contas, reservas e transações): uma mudança de saldo e a mudança de estado da
+transação que a causou são gravadas juntas, ou nenhuma das duas.
+
+**P2 - Se você removesse o volume do `docker-compose.yml` e recriasse os containers
+(`docker compose down` seguido de `up`), o que aconteceria com as contas? E se, no
+meio de uma transação 2PC, um participante perdesse o disco dessa forma: o que ele
+"esqueceria" e que problema isso causaria ao protocolo?**
+
+Sem o volume, `/dados` passa a ser parte do sistema de arquivos do próprio container.
+Esse disco é efêmero: o `down` **remove** os containers e, com eles, esse disco, e o
+`up` cria containers novos, a partir da imagem, sem nada em `/dados`. As agências
+subiriam sem nenhuma conta, como acontecia no Sprint 2 a cada reinício do processo.
+
+Um detalhe: um simples `docker compose restart`, ou o `restart: on-failure` depois
+de uma queda, **não** recria o container, só reinicia o processo. Nesse caso o
+estado sobreviveria até sem volume. O que apaga é recriar: `down`/`up`, mudar a
+imagem com `--build`, `docker compose rm`. Com o volume nomeado, nem isso apaga,
+porque o volume só some com `docker compose down -v`. Hoje existem
+`iceibank_dados-0`, `iceibank_dados-1` e `iceibank_dados-2` (`docker volume ls`).
+
+Num participante do 2PC, perder o disco é perder **a promessa**. Se ele votou SIM
+num débito, o disco guardava a participação `PREPARADO` e o valor em `reservado`.
+Depois de perdê-los:
+
+- **ele não sabe que está em dúvida:** não consulta o coordenador, porque não há
+  nenhuma participação `PREPARADO` para resolver;
+- **se a decisão for COMMIT, ele não consegue cumprir:** o coordenador reenvia a
+  decisão, e o participante responde "transação desconhecida", porque a decisão
+  chegou para um voto que ele não lembra de ter dado. Na transferência, o crédito
+  seria aplicado na outra agência e o débito nunca aconteceria, ou seja, dinheiro
+  criado do nada. Se a conta também sumiu, não há nem onde aplicar;
+- **a reserva some:** entre votar e receber a decisão, o valor reservado volta a
+  ficar "disponível", e um saque ou outra transferência poderia gastar um dinheiro
+  já prometido.
+
+O 2PC pressupõe que **o que foi gravado antes do voto sobrevive à queda**: o
+participante pode cair, mas volta lembrando. Perder o disco viola essa premissa, e
+nenhuma regra do protocolo compensa isso. Por isso a promessa é gravada antes de
+responder SIM, e por isso o volume é obrigatório.
+
+**P3 - O relógio vetorial (Sprint 2) não foi persistido: ao reiniciar, a agência
+volta a contar de `[0,0,0]`. Isso pode violar a causalidade registrada nos logs?
+Descreva um cenário concreto e proponha uma correção simples.**
+
+Pode, e aconteceu no nosso teste. O log de eventos agora fica no volume, então ele
+sobrevive ao restart e passa a misturar os eventos de antes e de depois. Trecho real
+de `/dados/eventos-agencia-0.jsonl` (hora em UTC), com o
+`docker compose restart agencia-0` entre 00:38:00 e 00:38:06:
+
+```
+00:37:31.219 [1, 0, 0]    ELEICAO_INICIADA         <- primeira subida
+00:37:57.019 [6, 9, 12]   CRIAR_CONTA  id 0
+00:37:57.132 [8, 9, 12]   TRANSFERENCIA_DEBITO  0 -> 1, 100
+00:37:57.490 [9, 9, 12]   TRANSFERENCIA_PUBLICADA
+00:38:00.618 [10, 9, 19]  LIDER_ANUNCIADO
+          --- restart: o vetor volta a [0, 0, 0] ---
+00:38:06.695 [1, 0, 0]    ELEICAO_INICIADA         <- vetor IGUAL ao da primeira subida
+00:38:06.854 [4, 9, 24]   LIDER_ANUNCIADO
+00:38:06.855 [10, 17, 28] LIDER_ANUNCIADO          <- posição 0 repete o 10 de antes
+```
+
+Três violações aparecem nesse trecho:
+
+1. **Dois eventos diferentes com o mesmo vetor.** As duas `ELEICAO_INICIADA` têm
+   `[1, 0, 0]`. Pela regra do vetor, são "o mesmo instante lógico", mas uma aconteceu
+   35 segundos depois da outra.
+2. **Causalidade invertida dentro da própria agência.** `TRANSFERENCIA_PUBLICADA
+   [9, 9, 12]` aconteceu antes de `ELEICAO_INICIADA [1, 0, 0]`, no mesmo processo.
+   Comparando os vetores, a eleição seria **anterior** à transferência
+   (`[1,0,0] <= [9,9,12]`). O `mesclar_logs.py` ordenaria a eleição antes da
+   transferência.
+3. **Eventos causalmente ordenados que parecem concorrentes.** `[9, 9, 12]`
+   (antes do restart) e `[4, 9, 24]` (depois) não são comparáveis: 9 > 4 numa
+   posição e 12 < 24 em outra. O relógio diria que são concorrentes, quando um
+   claramente veio antes do outro.
+
+O log mostra também por que o problema "se corrige" sozinho depois de poucos
+segundos: as outras agências guardam a posição 0 do vetor (o 10 que a agência 0
+tinha antes), e a primeira mensagem recebida faz o `ao_receber` puxar o máximo de
+volta (`[10, 17, 28]`). Mas isso depende de receber alguma mensagem, e os eventos
+locais entre o restart e essa mensagem ficam com vetores errados. É justamente o
+período de recuperação de uma falha, o que mais interessa investigar num log.
+
+Isso também afeta o app do Sprint 3: o `/sincronizar` compara o `vetorConhecido`
+com o vetor atual. Depois de um restart, o vetor da agência começa menor que o do
+app. Isso dá 409, o que é seguro, mas pela razão errada. Em tese, o vetor poderia
+até voltar a ficar igual ao que o app guardou e aplicar uma operação offline sem
+detectar o conflito.
+
+**Correção simples:** ao subir, retomar o vetor de onde parou, em vez de começar em
+`[0,0,0]`. A forma mais barata usa o que já existe: ler a **última linha** do
+`eventos-agencia-<id>.jsonl`, que fica no volume, e iniciar o relógio com o
+`timestampVetorial` dela. Como todo evento que muda o vetor é registrado no log,
+nenhum incremento se perde. Outra opção seria gravar o vetor no
+`estado-agencia-<id>.json`, mas o `salvar()` só roda quando o estado muda, e
+eventos do Bully avançam o vetor sem salvar. Ainda faltaria um cuidado: o evento é
+registrado **depois** de o vetor avançar. Se a agência cair entre os dois, o último
+incremento se perde, e o relógio repetiria um valor já enviado numa mensagem. Basta
+iniciar um passo à frente: `vetor[id] = último[id] + 1`.
+
+**P4 - O token interno é um segredo compartilhado: qualquer agência (ou quem o
+descobrir) pode chamar qualquer rota interna de qualquer outra. Quais são os limites
+dessa proteção? O que seria mais robusto (ex.: TLS mútuo, rede privada)?**
+
+O token separa "quem conhece o segredo" de "quem não conhece", e só isso. Limites
+na nossa implementação:
+
+- **Não identifica quem chama.** As três agências usam o mesmo valor. A agência 0
+  pode se passar pela 2 e anunciar `/bully/coordenador`, ou mandar um
+  `/2pc/decidir` com COMMIT para uma transação que não coordena. Qualquer agência
+  comprometida compromete todas.
+- **Vazou uma vez, vale para sempre.** Não expira. Para trocar o token, é preciso
+  reiniciar as três agências ao mesmo tempo (ele vem do `.env`).
+- **Viaja em texto puro.** As chamadas entre agências são HTTP, sem TLS. Quem
+  enxergar o tráfego da rede (outro container na mesma rede Docker, alguém na rede
+  do laboratório) lê o cabeçalho `x-token-interno` e passa a ter acesso total.
+- **Mensagens podem ser repetidas.** Sem carimbo de tempo nem número único, uma
+  requisição capturada pode ser reenviada depois. A idempotência do 2PC reduz o
+  estrago, mas não impede, por exemplo, reenviar um `/2pc/preparar` antigo.
+- **Fica exposto em vários lugares.** Está no `.env`, nas variáveis de ambiente
+  dos containers (`docker inspect` mostra) e na memória dos processos. Quem tiver
+  acesso ao Docker da máquina tem o token.
+- **As rotas internas ficam na mesma porta que as públicas.** O compose publica a
+  4000 na máquina inteira, e as rotas `/2pc/*` respondem nela. O token é a **única**
+  barreira entre a internet (ou a rede do laboratório) e as rotas que movimentam
+  dinheiro.
+
+O que seria mais robusto, em camadas:
+
+1. **Rede privada para as rotas internas.** As agências se falam pela rede interna do
+   Docker (`agencia-0`, `agencia-1`...). Bastaria servir as rotas internas numa
+   segunda porta que **não** é publicada (sem `ports:` no compose), ou separar uma
+   rede `interna`. Quem está fora da rede nem alcança essas rotas, com token ou sem.
+2. **TLS mútuo (mTLS).** Cada agência recebe o próprio certificado, assinado por uma
+   autoridade do banco, e as duas pontas apresentam certificado na conexão. Isso
+   resolve três problemas de uma vez: cifra o tráfego (não dá para ler o token,
+   porque nem existe token); **identifica** quem chama (a agência 2 sabe que quem
+   chamou é a 0, pelo certificado, e pode recusar um `/bully/coordenador` em que a
+   0 diz que a líder é a 2); e permite revogar o certificado de uma agência sem
+   mexer nas outras.
+3. **Requisições assinadas.** Um meio-termo sem TLS: cada agência com a própria
+   chave, e cada requisição com assinatura (HMAC ou chave pública) sobre o corpo,
+   um carimbo de tempo e um número único. Isso impede alteração e repetição e
+   identifica o remetente.
+4. **Segredos em um cofre** (secret manager, Docker secrets), com rotação periódica,
+   em vez de variável de ambiente.
+
+Para um trabalho com 3 agências na mesma máquina, o token é suficiente para mostrar
+o conceito. Em produção, o mínimo seria **rede privada + mTLS**.
+
+## [Sprint 4] Notas de implementação (Parte A)
+
+- **Lock no estado durável:** a seção 11 avisa que, fora do Node, `preparar`,
+  `decidir` e `salvar()` precisam de lock. Aqui o cuidado começa antes: as rotas
+  `def` rodam numa pool de threads e o consumidor do RabbitMQ em outra, então todo
+  trecho que muda contas faz a mudança **e** o `salvar()` dentro de
+  `with estado.lock:` (um `RLock`, porque `salvar()` também pega a lock). Ordem
+  das locks: sempre a do estado por fora e a do relógio por dentro. Nenhum trecho
+  pega a do estado segurando a do relógio, então não há deadlock.
+- **Rotas públicas mantidas:** o código do roteiro troca o modelo de conta
+  (`titular`, id gerado pela agência) e omite o JWT. Mantive o contrato dos sprints
+  anteriores (id escolhido pelo cliente, `nomeAluno`, JWT em todas as rotas
+  públicas), para não quebrar o frontend, o app nem o `testar.sh`. As respostas
+  ganharam `reservado` e `disponivel`, que o app e o frontend ignoram.
+- **Saque sem saldo passou de 400 para 422,** como o roteiro espera no cenário 8.5.
+  O app trata qualquer erro diferente de 409 como "operação recusada", então não
+  quebra.
+- **`/2pc/transacoes` já na Parte A:** o teste do token (passo 5 da seção 5.9) usa
+  essa rota. Por enquanto ela devolve listas vazias; as Partes B e C as preenchem.
+- **Correção do Bully (seção 6.4) aplicada junto:** ela depende do token interno (as
+  mensagens do Bully passaram a levar o cabeçalho) e resolve a corrida de subida
+  documentada no Sprint 3. Teste: um `/bully/coordenador` com `liderId: 1` enviado à
+  agência 2 gerou `LIDER_MENOR_REJEITADO` e a 2 continuou líder.
+- **Comparação do token com `hmac.compare_digest`:** leva o mesmo tempo acertando
+  ou errando no primeiro caractere, então não dá para descobrir o segredo medindo o
+  tempo de resposta.
+- **Segredos:** `TOKEN_INTERNO` fica no `.env` da raiz (lido pelo compose e pelo
+  `subir.sh`), e a `RABBITMQ_URL` continua em `agencia/.env`, injetada com
+  `env_file`. O `.dockerignore` exclui os `.env`, para que nenhum segredo fique
+  gravado nas camadas da imagem. Há um `.env.example` versionado como modelo.
+- **Portas 4000-4002 em tudo:** `OFFSET` passou a 0, como o roteiro indica para
+  containers. Os padrões do frontend (`App.tsx`, `api.ts`), do app (`config.dart`)
+  e dos scripts `.sh` foram atualizados junto.
+- **Logs no volume:** o `RegistroEventos` grava em `DATA_DIR`, então os
+  `.jsonl` também sobrevivem ao restart. Foi isso que deixou a P3 observável. Para
+  usar o `mesclar_logs.py` com os containers, copie os logs antes:
+  `docker compose cp agencia-0:/dados/eventos-agencia-0.jsonl agencia/data/`.
