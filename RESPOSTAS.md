@@ -1675,3 +1675,393 @@ o conceito. Em produção, o mínimo seria **rede privada + mTLS**.
   `.jsonl` também sobrevivem ao restart. Foi isso que deixou a P3 observável. Para
   usar o `mesclar_logs.py` com os containers, copie os logs antes:
   `docker compose cp agencia-0:/dados/eventos-agencia-0.jsonl agencia/data/`.
+
+## [Sprint 4] Parte B (seção 6.6)
+
+**Execução de referência (seção 6.5).** Papel do coordenador feito à mão, chamando
+as rotas internas da agência 0 com o token. Conta 0 começou com saldo 950:
+
+| Chamada | Resposta | Conta 0 depois |
+|---|---|---|
+| `preparar teste-1` (DÉBITO 100) | `voto: SIM` | saldo 950, **reservado 100**, disponível 850 |
+| o mesmo `preparar` de novo | `voto: SIM` | igual: reservado continua 100 |
+| saque de 900 (rota pública) | `422 Saldo insuficiente.` | igual: o reservado não pode ser sacado |
+| `decidir teste-1 COMMIT` | `200 ok` | saldo **850**, reservado 0 |
+| o mesmo COMMIT de novo | `200 ok` | igual: aplicado uma vez só |
+| `preparar teste-2` (DÉBITO 200) + `decidir ABORT` | `SIM`, depois `200 ok` | reservado 200 -> 0, saldo 850 inalterado |
+| `decidir COMMIT` de uma transação que a agência não conhece | `409 Transacao desconhecida` | - |
+| `decidir ABORT` de uma transação que a agência não conhece | `200 ok` | - |
+
+Uma observação que só apareceu no teste manual: o `teste-3` (DÉBITO 10) foi
+preparado indicando a agência 2 como coordenadora, que não conhece essa transação.
+Em menos de 3 s a resolução de dúvida perguntou à 2, recebeu ABORT (transação
+desconhecida, aborto presumido) e liberou a reserva sozinha. O COMMIT mandado à mão
+depois disso foi recusado com 409:
+
+```
+[6, 9, 12]  2PC_VOTO_SIM                {'txId': 'teste-3', 'tipo': 'DEBITO', 'idConta': 0, 'valor': 10.0}
+[8, 9, 12]  2PC_RESOLVIDA_POR_CONSULTA  {'txId': 'teste-3', 'decisao': 'ABORT', 'coordenador': 2}
+[9, 9, 12]  2PC_ABORT_APLICADO          {'txId': 'teste-3', ..., 'novoSaldo': 850.0}
+[11, 9, 12] 2PC_DECISAO_CONFLITANTE     {'txId': 'teste-3', 'decisao': 'COMMIT', 'estadoAtual': 'ABORTADO'}
+```
+
+Ou seja, para repetir a seção 6.5 à mão, `preparar` e `decidir` precisam ser
+chamados com menos de 3 s de intervalo (ou com o `decidir` no mesmo comando).
+
+**P1 - Por que o participante grava a promessa em disco antes de responder SIM?
+Descreva o que poderia dar errado se gravasse depois.**
+
+Porque o SIM é uma promessa da qual o coordenador vai depender: assim que recebe o
+SIM das duas agências, ele decide COMMIT e grava essa decisão. A partir daí, o
+participante **tem** que conseguir aplicar a operação, mesmo que caia e volte.
+
+Se gravasse depois, a sequência "responde SIM, cai antes de gravar" seria possível:
+
+1. o coordenador recebe SIM dos dois lados e decide COMMIT;
+2. o participante volta sem nenhum registro da transação e **sem a reserva**;
+3. a decisão chega (reentrega) e ele responde "transação desconhecida": não tem o
+   que aplicar. O outro lado já aplicou a parte dele, então o resultado é um crédito
+   sem débito (dinheiro criado do nada) ou um débito sem crédito, conforme quem
+   perdeu a memória;
+4. pior: entre a volta e a decisão, a conta aparece com o saldo todo "disponível", e
+   um saque pode gastar o dinheiro que estava prometido. Quando o COMMIT chegar,
+   não há mais saldo.
+
+Na ordem certa, a queda logo depois de gravar é inofensiva. É exatamente o ponto
+`participante-apos-votar`, testado com a agência 1 (transação `7928cb14`): ela
+gravou o voto e caiu antes de responder. O coordenador contou o voto como NÃO
+(timeout) e decidiu ABORT. Ao voltar, a agência 1 encontrou a participação
+`PREPARADO` no disco, perguntou ao coordenador e aplicou o ABORT. Saldos
+intactos.
+
+**P2 - O que significa a operação ser idempotente aqui? Por que a rede torna isso
+obrigatório, e não opcional?**
+
+Idempotente significa que **receber a mesma mensagem N vezes tem o mesmo efeito que
+receber uma vez**. No participante:
+
+- `preparar` repetido devolve o voto que já foi dado, sem reservar de novo. A
+  chave `txId:tipo` encontra a participação existente;
+- `decidir` repetido não aplica nada, porque só mexe em participações ainda
+  `PREPARADO`. Depois do primeiro COMMIT elas ficam `COMMITADO`.
+
+No teste, o COMMIT duplicado do `teste-1` deixou o saldo em 850, e não em 750.
+
+É obrigatório porque, numa rede, quem envia não consegue distinguir "a mensagem se
+perdeu" de "a mensagem chegou e a resposta se perdeu". Nos dois casos ele só vê um
+timeout, e a única reação segura é **mandar de novo**. O próprio coordenador faz
+isso de propósito: a reentrega reenvia a decisão a cada 3 s para quem não
+confirmou. No log da transação `7928cb14`, o coordenador mandou o ABORT para a
+agência 1 três vezes (`2PC_DECISAO_ENVIADA` às 19:25:58, 19:25:59 e 19:26:02)
+enquanto ela reiniciava. Se o `decidir` não fosse idempotente, cada reenvio de um
+COMMIT debitaria a conta de novo.
+
+**P3 - Por que o participante, depois de votar SIM, não pode decidir sozinho abortar
+(por exemplo, por timeout), mesmo que o coordenador esteja demorando?**
+
+Porque ele não sabe o que o coordenador já decidiu. "O coordenador está demorando"
+pode significar duas coisas que, vistas do participante, são idênticas:
+
+- o coordenador caiu **antes** de decidir (ABORT seria o certo); ou
+- o coordenador decidiu **COMMIT**, gravou, e a outra agência já aplicou a parte
+  dela. Só a mensagem para este participante se perdeu ou atrasou.
+
+No segundo caso, abortar sozinho criaria exatamente a inconsistência que o 2PC
+existe para evitar: crédito aplicado numa agência e débito desfeito na outra. Ao
+votar SIM, o participante abriu mão do direito de decidir. A única fonte da verdade
+passa a ser a decisão gravada no coordenador. Por isso a resolução de dúvida só
+**pergunta** (`/2pc/status/{txId}`) e espera, e por isso o 2PC bloqueia (Parte D,
+cenário 5).
+
+**P4 - Por que o débito reserva o valor na fase 1 em vez de simplesmente debitar? O
+que poderia acontecer com duas transferências simultâneas da mesma conta sem a
+reserva?**
+
+Debitar já na fase 1 tornaria o ABORT uma **compensação**: seria preciso devolver o
+dinheiro, e no meio-tempo o débito já teria sido visível (consultas, extrato,
+histórico). Isso é uma Saga, não 2PC. Com a reserva, a fase 1 não altera o saldo,
+só trava parte dele. Um ABORT apenas destrava (`reservado -= valor`) e não deixa
+rastro no saldo, e o COMMIT faz o débito de fato.
+
+Sem reserva, duas transferências simultâneas da mesma conta poderiam gastar o mesmo
+dinheiro duas vezes. Conta com 1000, duas transferências de 800 chegando ao mesmo
+tempo:
+
+1. a fase 1 da primeira confere: saldo 1000 >= 800, vota SIM;
+2. a fase 1 da segunda confere: saldo **ainda** 1000 >= 800, vota SIM;
+3. as duas recebem COMMIT, e o saldo termina em -600.
+
+Com a reserva, a primeira deixa `disponivel = 200`, e a segunda vota NÃO (saldo
+insuficiente). No teste, com 100 reservados, o saque de 900 foi recusado
+(disponível 850). Em Python ainda há a lock: a verificação do disponível e a reserva
+acontecem dentro de `with estado.lock:`, então duas threads não conseguem conferir o
+mesmo disponível antes de alguma reservar.
+
+## [Sprint 4] Parte C (seção 7.4)
+
+**Execução de referência (seção 7.3).** Líder: agência 2. Contas antes: 0 = 850,
+1 = 1100, 2 = 1000 e 3 = 500 (criada na agência 0 para o caso de mesma agência).
+**Soma 3450.**
+
+| Pedido (rota pública, com JWT) | Recebido por | Resultado | Efeito |
+|---|---|---|---|
+| 0 -> 1, 100 | agência 0 (não líder, encaminha) | `200 COMMIT` em 0,128 s | conta 0 = 750, conta 1 = 1200 |
+| 0 -> 1, 99999 | agência 0 | `422 ABORT` "Saldo insuficiente." | nada |
+| 0 -> 99, 50 | agência 0 | `422 ABORT` "Conta 99 nao encontrada nesta agencia." | nada: o débito **não** foi aplicado |
+| 0 -> 3, 25 (mesma agência) | agência 1 (não líder) | `200 COMMIT` | conta 0 = 725, conta 3 = 525 |
+| 2 -> 0, 40 | agência 2 (a própria líder) | `200 COMMIT` | conta 2 = 960, conta 0 = 765 |
+| sem JWT | agência 2 | `401` | nada |
+
+Depois: 765 + 1200 + 960 + 525 = **3450**. A soma não mudou e não ficou nada
+reservado (`agencia/transacoes.py`).
+
+Log da líder para a transferência `98e3c542` (0 -> 1, 100), com as duas fases:
+
+```
+agencia-2 [3, 9, 15]   2PC_INICIO            idOrigem 0, idDestino 1, valor 100
+agencia-2 [3, 9, 16]   2PC_PREPARAR_ENVIADO  para 0: DEBITO conta 0
+agencia-2 [3, 9, 17]   2PC_PREPARAR_ENVIADO  para 1: CREDITO conta 1
+agencia-0 [14, 9, 16]  2PC_VOTO_SIM          DEBITO conta 0
+agencia-1 [3, 13, 17]  2PC_VOTO_SIM          CREDITO conta 1
+agencia-2 [15, 14, 20] 2PC_DECISAO_COMMIT    <- gravada em disco antes de enviar
+agencia-2 [15, 14, 21] 2PC_DECISAO_ENVIADA   para 0
+agencia-2 [15, 14, 22] 2PC_DECISAO_ENVIADA   para 1
+agencia-1 [15, 16, 22] 2PC_COMMIT_APLICADO   CREDITO conta 1, novoSaldo 1200
+agencia-0 [17, 14, 21] 2PC_COMMIT_APLICADO   DEBITO conta 0, novoSaldo 750
+agencia-2 [18, 17, 25] 2PC_CONCLUIDA         COMMIT
+```
+
+O vetor da decisão (`[15, 14, 20]`) já incorpora as posições 0 e 1 dos dois votos
+(14 e 13 <= 14): a decisão é causalmente posterior aos dois SIM. É o que se espera.
+
+**Comparação com o Sprint 2 (destino inexistente).** No Sprint 2, a transferência
+0 -> 99 debitava a conta 0 na hora, publicava o crédito e respondia 200. O
+consumidor da agência 0 (99 % 3 = 0) não achava a conta 99 e mandava a mensagem
+para a dead-letter queue. A mensagem não se perdia, mas o dinheiro saía da conta 0
+e não chegava a lugar nenhum, até alguém tratar a DLQ à mão. Agora a agência 0 vota
+NÃO para o crédito na conta 99 **antes** de qualquer débito, e o coordenador
+aborta: o cliente recebe 422 com o motivo, e nada muda.
+
+**P1 - O coordenador grava a decisão em disco antes de comunicá-la aos participantes.
+Por quê? O que poderia acontecer se a ordem fosse inversa e ele caísse entre as duas
+etapas?**
+
+Porque a decisão só pode ser tomada **uma vez**. A partir do momento em que algum
+participante a recebe, ela precisa ser a mesma para todos, mesmo que o coordenador
+caia. Gravar antes garante que, ao voltar, ele encontra `DECIDIDA` com a decisão e
+**reentrega a mesma**. É o que a reentrega periódica faz com as transações
+`DECIDIDA` ainda não confirmadas.
+
+Na ordem inversa: o coordenador envia COMMIT para a agência 0, que debita, e cai
+antes de gravar e de enviar para a agência 1. Ao voltar, o disco mostra a transação
+em `PREPARANDO`, e o `recuperar()` aplica o **aborto presumido**. A agência 1, em
+dúvida, pergunta e recebe ABORT. Resultado: a agência 0 debitou (COMMIT) e a 1
+liberou (ABORT), ou seja, dinheiro destruído. É o mesmo defeito do Sprint 2 (debita
+de um lado e não credita do outro), agora causado por uma decisão contraditória.
+
+**P2 - Explique por que o aborto presumido é seguro para transações que ficaram na
+fase 1, mas não seria seguro presumir COMMIT para elas.**
+
+Uma transação em `PREPARANDO` nunca teve decisão gravada. Como a decisão é gravada
+**antes** de ser enviada (P1), nenhum participante pode ter recebido COMMIT. No pior
+caso, alguns votaram SIM e reservaram. Abortar só libera essas reservas: ninguém
+aplicou nada, então não há nada a desfazer e nenhum participante fica contrariado.
+
+Presumir COMMIT não é seguro porque o coordenador **não sabe** como cada um votou.
+Os votos só ficam no disco dele junto com a decisão, e a queda aconteceu antes. Pode
+ter havido um NÃO, como saldo insuficiente ou a conta 99 inexistente, e aí não há o
+que commitar: aplicar o crédito sem o débito criaria dinheiro. Pode também ter havido
+um participante que nunca recebeu o `preparar` e não reservou nada. O COMMIT exige a
+certeza de que **todos** prometeram. Na falta de informação, a única decisão
+compatível com qualquer combinação de votos é ABORT.
+
+**P3 - A mesma agência pode ser coordenadora e participante da mesma transação
+(ex.: a líder é a agência 2 e a conta de destino está nela). Isso causa algum
+problema para o protocolo? Como o código lida com isso?**
+
+Não causa problema para o protocolo, porque os dois papéis ficam separados mesmo
+dentro da mesma agência:
+
+- **Dados separados:** o coordenador guarda em `estado.coordenacoes` e o
+  participante em `estado.participacoes`, com estados próprios (a transação
+  `89cb3cdc`, 2 -> 0, aparece na agência 2 como `[coordenador] CONCLUIDA COMMIT` e
+  `[participante] DEBITO conta 2 COMMITADO`);
+- **Mesma comunicação:** o coordenador não chama o participante local por
+  atalho, e sim pela rota `/2pc/preparar` via HTTP, como faz com as outras. O
+  código é um só, e os votos, as decisões e o relógio vetorial são registrados do
+  mesmo jeito.
+
+O que exigiu cuidado em Python foi a concorrência dessa chamada a si mesmo. O
+`coordenar` é `async` e espera (`await`) a resposta do `/2pc/preparar` da própria
+agência. Para isso o event loop precisa estar livre para atender a requisição. As
+rotas `preparar`, `decidir` e `status` são `def` (rodam numa thread da pool), e o
+coordenador nunca segura a lock do estado enquanto espera uma resposta. Se segurasse,
+a thread do `preparar` ficaria esperando a mesma lock: deadlock.
+
+Há uma consequência de disponibilidade: se essa agência cair, ela derruba os dois
+papéis ao mesmo tempo. Na volta, o `recuperar()` roda antes de a agência aceitar
+requisições. Então, quando a resolução de dúvida do próprio participante pergunta
+"qual foi a decisão?" a si mesma, o coordenador já tem a resposta.
+
+Um caso parecido é a **mesma agência participando duas vezes**: transferência entre
+contas da mesma agência (0 -> 3, transação `97abe9fa`), ou destino inexistente
+cuja partição cai na mesma agência (0 -> 99, porque 99 % 3 = 0). Por isso a chave da
+participação é `txId:tipo`. Com só o `txId`, o voto do crédito sobrescreveria o do
+débito.
+
+**P4 - Compare com o Sprint 2 (debita e depois publica no RabbitMQ). Que garantia o
+2PC dá e a abordagem anterior não dava? Que custo o 2PC introduz (latência,
+disponibilidade)?**
+
+**Garantia:** atomicidade entre agências. Ou débito e crédito acontecem, ou nenhum
+dos dois, mesmo com quedas no meio. No Sprint 2, o "publicou" garantia a
+**entrega** da mensagem, mas não que ela pudesse ser **aplicada**. Conta de
+destino inexistente, ou estado perdido, terminava em débito sem crédito e na DLQ. E
+uma queda entre debitar e publicar perdia o dinheiro de vez. O 2PC verifica os dois
+lados antes de mexer em qualquer um.
+
+**Custos:**
+
+- **Latência:** um pedido virou várias trocas. Encaminhamento até a líder, um
+  `preparar` para cada participante, cada um com `fsync`, a gravação da decisão,
+  um `decidir` para cada participante, de novo com `fsync`. Na mesma máquina, a
+  transferência 0 -> 1 levou 0,128 s. Entre máquinas de verdade, cada ida e volta
+  pesa, e o pedido fica bloqueado até o fim da fase 2.
+- **Disponibilidade:** é o custo maior. No Sprint 2, uma transferência para uma
+  agência **fora do ar** dava certo: o crédito esperava na fila durável. Agora, se
+  qualquer participante não responder em 2 s, a transferência é **abortada**, e sem
+  líder não há transferência nenhuma (503). O 2PC troca disponibilidade por
+  consistência.
+- **Bloqueio:** se o coordenador cair depois dos votos SIM, o dinheiro reservado
+  fica preso até ele voltar (Parte D, cenário 5).
+- **Vazão:** toda transferência passa pela líder, e as reservas tiram dinheiro de
+  circulação enquanto a transação está aberta.
+
+## [Sprint 4] Parte E (seção 9.3)
+
+**Script:** `agencia/transacoes.py`, a adaptação do `transacoes.js` do roteiro.
+Usa só a biblioteca padrão do Python (`python3 agencia/transacoes.py`, sem o
+`.venv`) e lê o `TOKEN_INTERNO` do terminal ou do `.env` da raiz. Além das
+transações, mostra as contas de cada agência e confere o **invariante da Parte D**:
+a soma dos saldos, o total reservado e quantas participações estão em dúvida. Para
+isso, a rota `/2pc/transacoes` também devolve as contas (saldo e reservado). A opção
+`--ultimas N` limita a lista às N transações mais recentes de cada agência.
+
+**Depois de uma transferência bem-sucedida (9.2, item 1)** (trecho):
+
+```
+=== Agencia 0 (http://127.0.0.1:4000) ===
+  [participante] 97abe9fa  CREDITO conta 3 valor 25.0  estado=COMMITADO
+  [participante] 89cb3cdc  CREDITO conta 0 valor 40.0  estado=COMMITADO
+  contas -> 0: 765, 3: 525  |  vetor [8, 2, 8]
+
+=== Agencia 2 (http://127.0.0.1:4002) ===
+  [coordenador]  97abe9fa  conta 0 -> 3 valor 25.0  estado=CONCLUIDA  decisao=COMMIT
+  [coordenador]  89cb3cdc  conta 2 -> 0 valor 40.0  estado=CONCLUIDA  decisao=COMMIT
+  [participante] 89cb3cdc  DEBITO  conta 2 valor 40.0  estado=COMMITADO
+  contas -> 2: 960  |  vetor [0, 2, 9]
+
+=== Invariante ===
+  soma dos saldos: 3450
+  total reservado: 0  |  participacoes em duvida (PREPARADO): 0
+```
+
+Só a agência 2 (a líder) aparece como `[coordenador]`, com estado `CONCLUIDA`. As
+agências das contas aparecem como `[participante]`, com `COMMITADO` ou
+`ABORTADO`. A agência 2 aparece nos dois papéis quando uma das contas é dela. Uma
+transferência de mesma agência gera duas linhas de participante na mesma agência
+(débito e crédito).
+
+**P1 - O estado das transações só cresce: nada é removido. Num sistema real, isso é
+um problema? Que política de limpeza (e que cuidado com o aborto presumido) você
+proporia?**
+
+É um problema. O estado inteiro é regravado a cada `salvar()`, então cada
+operação fica mais lenta conforme o histórico cresce. Tudo isso também fica na
+memória e volta inteiro na resposta de `/2pc/transacoes`. Com milhões de
+transferências, cada depósito reescreveria um arquivo enorme.
+
+Política proposta:
+
+- **Coordenador:** apagar só transações `CONCLUIDA`, ou seja, as que **todos** os
+  participantes confirmaram. Uma `DECIDIDA` ainda não confirmada não pode sair do
+  estado: é ela que sustenta a reentrega. E aqui está o cuidado com o aborto
+  presumido. Se o coordenador apagasse uma COMMIT antes de todos confirmarem, um
+  participante em dúvida perguntaria e o `status_de` responderia
+  "desconhecida = ABORT". Esse participante abortaria uma transação que os outros
+  commitaram. **Esquecer uma transação equivale a decidir ABORT**, então só se
+  esquece o que todos já sabem como terminou. As ABORT têm uma vantagem: podem até
+  ser apagadas antes da confirmação, porque a resposta para "desconhecida" é a
+  mesma.
+- **Participante:** apagar `COMMITADO` e `ABORTADO` depois de um prazo (por exemplo,
+  dias), não logo após o fim. O registro é o que torna o `preparar` idempotente. Se
+  um `preparar` atrasado chegasse depois da limpeza, seria tratado como transação
+  nova e reservaria o dinheiro de novo. O prazo precisa ser maior que o tempo máximo
+  que uma mensagem pode ficar circulando e sendo reenviada. Uma alternativa é
+  guardar só o `txId` e o estado final (uma "lápide"), muito menor que o registro
+  completo.
+- **Histórico:** o que sai do estado vai para um arquivo de arquivamento ou banco,
+  para auditoria. O `eventos-*.jsonl` já registra cada passo.
+
+**P2 - Os logs de eventos usam o relógio vetorial do Sprint 2. Em que situação o
+vetor ajuda a entender uma falha do 2PC que o horário de parede não ajudaria?**
+
+Quando é preciso saber **se o coordenador decidiu sabendo de um voto**, e não só
+qual veio primeiro no relógio. No teste de queda do participante (transação
+`7928cb14`, `participante-apos-votar` na agência 1):
+
+```
+19:25:58.333 agencia-1 [52, 26, 83] 2PC_VOTO_SIM       CREDITO conta 1   <- e caiu
+19:25:58.352 agencia-2 [56, 23, 85] 2PC_VOTO_TIMEOUT   agencia 1
+19:25:58.376 agencia-2 [56, 23, 86] 2PC_DECISAO_ABORT
+```
+
+Pelo horário de parede, o voto SIM (`.333`) veio **antes** da decisão ABORT
+(`.376`). Lendo assim, parece que o coordenador recebeu o SIM e abortou mesmo
+assim, o que seria um bug grave. O vetor desfaz o engano: a decisão tem `23` na
+posição da agência 1, e o voto tem `26`. A decisão **não** é causalmente posterior
+ao voto (`26 > 23`), então os dois eventos são **concorrentes**. O coordenador
+decidiu sem ter recebido aquele voto, que de fato nunca chegou, porque a agência 1
+caiu antes de responder. É o comportamento correto (timeout = NÃO). O horário só
+diz "antes/depois"; o vetor diz "um soube do outro ou não".
+
+O horário de parede também engana de outra forma. Os containers compartilham o
+relógio desta máquina, mas em máquinas diferentes uma diferença de alguns
+milissegundos entre os relógios inverteria a ordem desses eventos. O vetor não
+depende de relógio físico.
+
+O mesmo log mostra a limitação da P3 da Parte A: depois do restart, a agência 1
+registrou `2PC_RESOLVIDA_POR_CONSULTA` com `[0, 3, 0]`, porque o vetor voltou ao
+zero e perdeu a ligação causal com o próprio voto.
+
+## [Sprint 4] Notas de implementação (Partes B, C e E)
+
+- **Arquivos:** `services/falhas.py`, `services/participante.py`,
+  `services/coordenador.py`, `models/protocolo.py`, rotas em
+  `controllers/protocolo.py` (`/2pc/preparar`, `/2pc/decidir`,
+  `/2pc/status/{txId}`, `/2pc/coordenar` e `/2pc/transacoes`, todas com token) e o
+  novo `controllers/transferencias.py`.
+- **Concorrência:** o participante roda nas threads da pool (rotas `def`) e faz
+  toda leitura e alteração de contas e participações, e o `salvar()`, dentro de
+  `estado.lock`. O coordenador roda no event loop e só pega a lock em trechos curtos,
+  **sem `await` dentro**, para nunca segurá-la enquanto espera outra agência. A
+  resolução de dúvida chama o `decidir` com `asyncio.to_thread`, para o `fsync` não
+  travar o event loop.
+- **Queda injetada com `os._exit(1)`:** `sys.exit` só levanta `SystemExit`, que o
+  FastAPI transformaria num erro 500 com a agência ainda de pé. `os._exit` encerra o
+  processo na hora, sem `finally`, como uma queda real. O código 1 aciona o
+  `restart: on-failure`. Testado com `participante-apos-votar` na agência 1
+  (`RestartCount=1` e resolução por consulta).
+- **Resposta compatível com o app e o frontend:** além de `txId`, `resultado`,
+  `motivos` e `pendentesDeConfirmacao`, a resposta traz `mensagem` (COMMIT) ou
+  `erro` (ABORT), os campos que os dois já exibem. O app mostra o motivo do ABORT
+  sem nenhuma mudança.
+- **Decisão conflitante recusada:** um COMMIT para uma participação já `ABORTADO`
+  (ou o contrário) não acontece no protocolo, mas aparece em teste manual. Responde
+  409 e registra `2PC_DECISAO_CONFLITANTE`, em vez de devolver "ok" sem aplicar nada.
+- **Eventos com `idConta`:** os eventos do participante levam `idConta`, então o
+  `/contas/{id}/historico` (o extra do Sprint 1) continua mostrando as transferências.
+- **RabbitMQ:** as transferências não publicam mais no broker. O 2PC substitui o
+  fluxo do Sprint 2, como o roteiro faz ao trocar o controller. O consumidor e a
+  dead-letter queue continuam ativos (`[RabbitMQ] agencia N consumindo
+  fila-agencia-N`), então créditos que ainda estejam na fila são aplicados.
