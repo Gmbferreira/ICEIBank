@@ -1,111 +1,62 @@
-import pika
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse
 
 import src.config as config
 from src.controllers.auth import obter_usuario_atual
 from src.models.contas import TransferenciaRequest
-from src.services.mensageria import descrever_erro, publicar, routing_key_credito
-from src.services.saldo import saldo_disponivel
 
 router = APIRouter(tags=["transferencias"])
+
+# O pedido encaminhado espera o 2PC inteiro na lider (votos com timeout de 2 s +
+# entrega da decisao): bem mais que o timeout de 1 s do Bully.
+TIMEOUT_ENCAMINHAMENTO_SEGUNDOS = 15.0
 
 
 @router.post("/transferencias", dependencies=[Depends(obter_usuario_atual)])
 async def transferir(request: Request, dados: TransferenciaRequest):
-    relogio = request.app.state.relogio
-    registro = request.app.state.registro
-    estado = request.app.state.estado
+    """Sprint 4: toda transferencia passa pelo Two-Phase Commit.
+
+    Qualquer agencia recebe o pedido do cliente (continua exigindo JWT), mas quem
+    COORDENA e sempre a lider eleita pelo Bully. Se esta agencia nao e a lider,
+    encaminha o pedido a ela pela rota interna /2pc/coordenar.
+
+    Sprint 2 -> Sprint 4: antes, o debito era aplicado aqui e o credito publicado
+    no RabbitMQ; se a agencia caisse entre os dois, o dinheiro sumia. Agora o
+    debito so e aplicado quando a lider decide COMMIT, e ela so decide COMMIT se
+    os dois lados (debito e credito) prometeram, em disco, que conseguem aplicar.
+
+    Respostas: 200 (COMMIT), 422 (ABORT, com os motivos) e 503 (sem lider, ou a
+    lider nao respondeu - nada foi aplicado, ou o 2PC se resolve sozinho).
+    """
     id_agencia = request.app.state.id_agencia
+    if dados.valor <= 0:
+        raise HTTPException(status_code=400, detail="Valor deve ser maior que zero.")
+    if dados.idOrigem == dados.idDestino:
+        raise HTTPException(status_code=400, detail="Origem e destino devem ser diferentes.")
 
-    agencia_destino = config.agencia_responsavel(dados.idDestino)
+    lider = request.app.state.bully.obter_lider_atual()
+    if lider is None:
+        raise HTTPException(status_code=503, detail="Sem lider eleita no momento. Tente novamente.")
 
-    # O debito e sempre local, pois esta agencia e a dona da conta de origem.
-    # Sprint 4 (Parte A): debito gravado em disco; a Parte C troca este fluxo
-    # inteiro pelo 2PC.
-    with estado.lock:
-        conta_origem = estado.contas.get(dados.idOrigem)
-        if conta_origem is None:
-            raise HTTPException(status_code=404, detail="Conta de origem nao encontrada nesta agencia.")
-        if saldo_disponivel(conta_origem) < dados.valor:
-            raise HTTPException(status_code=422, detail="Saldo insuficiente.")
-        vetor_debito = relogio.evento_local()
-        conta_origem.saldo -= dados.valor
-        estado.salvar()
-    registro.registrar("TRANSFERENCIA_DEBITO", vetor_debito, {
-        "idOrigem": dados.idOrigem,
-        "idDestino": dados.idDestino,
-        "valor": dados.valor,
-    })
+    if lider == id_agencia:
+        resumo = await request.app.state.coordenador.coordenar(dados.idOrigem, dados.idDestino, dados.valor)
+        return JSONResponse(status_code=200 if resumo["resultado"] == "COMMIT" else 422, content=resumo)
 
-    if agencia_destino == id_agencia:
-        # Caso simples: mesma agencia, credita direto (sem mensagem entre agencias,
-        # portanto sem ao_enviar/ao_receber do relogio vetorial).
-        with estado.lock:
-            conta_destino = estado.contas.get(dados.idDestino)
-            if conta_destino is None:
-                conta_origem.saldo += dados.valor
-                estado.salvar()
-                raise HTTPException(status_code=404, detail="Conta de destino nao encontrada.")
-            vetor_credito = relogio.evento_local()
-            conta_destino.saldo += dados.valor
-            estado.salvar()
-        registro.registrar("TRANSFERENCIA_CREDITO", vetor_credito, {
-            "idOrigem": dados.idOrigem,
-            "idDestino": dados.idDestino,
-            "valor": dados.valor,
-        })
-        return {"mensagem": "Transferencia concluida (mesma agencia)."}
-
-    # Caso entre agencias (Sprint 2): em vez de chamar a outra agencia por REST,
-    # publica-se um evento na exchange. Quem aplica o credito e a agencia de
-    # destino, quando ela estiver disponivel - mesmo que esteja fora do ar no
-    # momento da publicacao, porque a mensagem fica retida na fila duravel.
-    vetor_envio = relogio.ao_enviar()
-
+    url = next(a["url"] for a in config.AGENCIAS if a["id"] == lider)
     try:
-        # O publicacao e bloqueante (pika), entao vai para uma thread do pool:
-        # se fosse direto aqui, travaria o event loop do servidor.
-        await run_in_threadpool(
-            publicar,
-            routing_key_credito(agencia_destino),
-            {
-                "idConta": dados.idDestino,
-                "valor": dados.valor,
-                "vetorEnvio": vetor_envio,
-                "origemAgencia": id_agencia,
-            },
-        )
-    except (pika.exceptions.AMQPError, OSError) as erro:
-        # O broker nao assumiu a mensagem, entao o debito acima e desfeito: aqui
-        # NAO ha o problema do Sprint 1 (dinheiro pendurado sem entrega). Com a
-        # publicacao confirmada pelo broker, "publicou" significa "o broker
-        # assumiu a responsabilidade de entregar".
-        registro.registrar("TRANSFERENCIA_PUBLICACAO_FALHOU", relogio.evento_local(), {
-            "idOrigem": dados.idOrigem,
-            "idDestino": dados.idDestino,
-            "valor": dados.valor,
-            "erro": descrever_erro(erro),
-        })
-        with estado.lock:
-            conta_origem.saldo += dados.valor
-            estado.salvar()
+        async with httpx.AsyncClient(
+            timeout=TIMEOUT_ENCAMINHAMENTO_SEGUNDOS,
+            headers={config.CABECALHO_TOKEN_INTERNO: config.TOKEN_INTERNO},
+        ) as cliente:
+            resposta = await cliente.post(f"{url}/2pc/coordenar", json=dados.model_dump())
+        corpo = resposta.json()
+    except (httpx.HTTPError, ValueError):
         raise HTTPException(
-            status_code=502,
-            detail="Falha ao publicar a transferencia no broker. Debito revertido.",
+            status_code=503,
+            detail=f"Coordenador (agencia {lider}) indisponivel. Nada foi aplicado, ou o 2PC resolvera sozinho; consulte o saldo antes de repetir.",
         )
-
-    registro.registrar("TRANSFERENCIA_PUBLICADA", vetor_envio, {
-        "idOrigem": dados.idOrigem,
-        "idDestino": dados.idDestino,
-        "valor": dados.valor,
-        "agenciaDestino": agencia_destino,
-        "routingKey": routing_key_credito(agencia_destino),
-    })
-
-    # Repare na mudanca de sentido da resposta: 200 significa "a mensagem foi
-    # publicada", nao "o credito ja foi aplicado na outra agencia".
-    return {
-        "mensagem": "Transferencia publicada para a agencia de destino (entrega assincrona).",
-        "status": "publicada",
-    }
+    if resposta.status_code == 409:
+        # A lider mudou entre a consulta e o encaminhamento (eleicao em curso).
+        raise HTTPException(status_code=503, detail="A lider mudou durante o pedido. Tente novamente.")
+    return JSONResponse(status_code=resposta.status_code, content=corpo)

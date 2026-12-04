@@ -15,6 +15,8 @@ from src.services.mensageria import (
 )
 from src.services.armazenamento import EstadoDuravel
 from src.services.bully_service import ServicoBully
+from src.services.coordenador import Coordenador
+from src.services.participante import Participante
 from src.services.registro_eventos import RegistroEventos
 from src.services.relogio_vetorial import RelogioVetorial
 
@@ -97,7 +99,13 @@ def create_app():
         # Parte B: a cada poucos segundos, confere se a lider ainda responde e,
         # se nao, dispara uma nova eleicao sozinha (failover automatico).
         app.state.bully.iniciar_heartbeat()
+        # Sprint 4 (2PC): o participante pergunta ao coordenador sobre transacoes
+        # em duvida, e o coordenador reenvia decisoes ainda nao confirmadas.
+        app.state.participante.iniciar_resolucao()
+        app.state.coordenador.iniciar_reentrega()
         yield
+        app.state.coordenador.encerrar()
+        app.state.participante.encerrar()
         app.state.bully.encerrar()
         parar_consumidor()
         fechar_publicador()
@@ -120,6 +128,12 @@ def create_app():
     # Sprint 4: contas (e, a partir das Partes B e C, as transacoes 2PC) saem
     # da memoria e passam a viver em disco, carregadas aqui ao subir.
     app.state.estado = EstadoDuravel(id_agencia)
+    app.state.participante = Participante(id_agencia, app.state.relogio, app.state.registro, app.state.estado)
+    app.state.coordenador = Coordenador(id_agencia, app.state.relogio, app.state.registro, app.state.estado)
+
+    # Recuperacao ANTES de aceitar requisicoes: decide o destino das transacoes
+    # que esta agencia coordenava quando caiu (aborto presumido, Parte C).
+    app.state.coordenador.recuperar()
     app.state.bully = ServicoBully(id_agencia, app.state.relogio, app.state.registro)
 
     @app.exception_handler(HTTPException)
